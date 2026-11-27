@@ -1,0 +1,20 @@
+{
+  "source": "builtin",
+  "applications": [
+    {
+      "app_key": "nocturn.vr.daemon",
+      "launch_type": "binary",
+      "binary_path_windows": "nocturnvr.exe",
+      "binary_path_linux": "nocturnvr",
+      "arguments": "--autolaunch",
+      "is_dashboard_overlay": false,
+      "autolaunch": true,
+      "strings": {
+        "en_us": {
+          "name": "NocturnVR",
+          "description": "Zero-overhead circadian display filter and VR sleep daemon for SteamVR"
+        }
+      }
+    }
+  ]
+}

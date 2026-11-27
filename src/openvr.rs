@@ -4,12 +4,15 @@ use core::ffi::c_void;
 use core::mem::{offset_of, size_of, transmute};
 
 pub const VR_APPLICATION_BACKGROUND: i32 = 3;
+pub const VR_APPLICATION_UTILITY: i32 = 4;
 pub const VR_INIT_ERROR_NONE: i32 = 0;
 pub const VR_SETTINGS_ERROR_NONE: i32 = 0;
+pub const VR_APPLICATION_ERROR_NONE: i32 = 0;
 pub const VR_EVENT_QUIT: u32 = 700;
 
 const FNTABLE_IVR_SETTINGS_003: &[u8] = b"FnTable:IVRSettings_003\0";
 const FNTABLE_IVR_SYSTEM_022: &[u8] = b"FnTable:IVRSystem_022\0";
+const FNTABLE_IVR_APPLICATIONS_007: &[u8] = b"FnTable:IVRApplications_007\0";
 
 const SECTION_STEAMVR: &[u8] = b"steamvr\0";
 const KEY_COLOR_GAIN_R: &[u8] = b"hmdDisplayColorGainR\0";
@@ -23,6 +26,7 @@ pub enum OpenVrError {
     InitFailed(i32),
     InterfaceFailed(i32),
     SettingsError(i32),
+    ApplicationError(i32),
 }
 
 #[repr(C)]
@@ -69,6 +73,17 @@ pub struct VrIvrSystemFnTable {
     pub _slots_44_to_45: [usize; 2],
 }
 
+#[repr(C)]
+pub struct VrIvrApplicationsFnTable {
+    pub add_application_manifest: unsafe extern "system" fn(*const u8, bool) -> i32,
+    pub remove_application_manifest: unsafe extern "system" fn(*const u8) -> i32,
+    pub is_application_installed: unsafe extern "system" fn(*const u8) -> bool,
+    pub _slots_3_to_16: [usize; 14],
+    pub set_application_auto_launch: unsafe extern "system" fn(*const u8, bool) -> i32,
+    pub get_application_auto_launch: unsafe extern "system" fn(*const u8) -> bool,
+    pub _slots_19_to_29: [usize; 11],
+}
+
 const _: () = {
     assert!(size_of::<VrIvrSettingsFnTable>() == 11 * size_of::<usize>());
     assert!(offset_of!(VrIvrSettingsFnTable, set_float) == 3 * size_of::<usize>());
@@ -77,6 +92,18 @@ const _: () = {
     assert!(size_of::<VrIvrSystemFnTable>() == 46 * size_of::<usize>());
     assert!(offset_of!(VrIvrSystemFnTable, poll_next_event) == 29 * size_of::<usize>());
     assert!(offset_of!(VrIvrSystemFnTable, acknowledge_quit_exiting) == 43 * size_of::<usize>());
+
+    assert!(size_of::<VrIvrApplicationsFnTable>() == 30 * size_of::<usize>());
+    assert!(offset_of!(VrIvrApplicationsFnTable, add_application_manifest) == 0);
+    assert!(
+        offset_of!(VrIvrApplicationsFnTable, remove_application_manifest) == size_of::<usize>()
+    );
+    assert!(
+        offset_of!(VrIvrApplicationsFnTable, set_application_auto_launch) == 17 * size_of::<usize>()
+    );
+    assert!(
+        offset_of!(VrIvrApplicationsFnTable, get_application_auto_launch) == 18 * size_of::<usize>()
+    );
 
     #[cfg(target_os = "windows")]
     assert!(size_of::<VREvent>() == 64);
@@ -93,10 +120,23 @@ pub struct OpenVr {
     shutdown_internal: FnVrShutdownInternal,
     settings: *const VrIvrSettingsFnTable,
     system: *const VrIvrSystemFnTable,
+    applications: *const VrIvrApplicationsFnTable,
 }
 
 impl OpenVr {
     pub fn init_background() -> Result<Self, OpenVrError> {
+        Self::init_with_type(VR_APPLICATION_BACKGROUND, true, false)
+    }
+
+    pub fn init_utility() -> Result<Self, OpenVrError> {
+        Self::init_with_type(VR_APPLICATION_UTILITY, false, true)
+    }
+
+    fn init_with_type(
+        app_type: i32,
+        need_settings: bool,
+        need_applications: bool,
+    ) -> Result<Self, OpenVrError> {
         let lib_handle = load_openvr_library().ok_or(OpenVrError::LibraryNotFound)?;
 
         let init_internal: FnVrInitInternal = unsafe {
@@ -122,28 +162,54 @@ impl OpenVr {
         };
 
         let mut init_err: i32 = 0;
-        let token = unsafe { init_internal(&mut init_err, VR_APPLICATION_BACKGROUND) };
+        let token = unsafe { init_internal(&mut init_err, app_type) };
         if init_err != VR_INIT_ERROR_NONE || token == 0 {
             unsafe { close_library(lib_handle) };
             return Err(OpenVrError::InitFailed(init_err));
         }
 
-        let mut iface_err: i32 = 0;
-        let settings_ptr =
-            unsafe { get_generic_interface(FNTABLE_IVR_SETTINGS_003.as_ptr(), &mut iface_err) };
-        if iface_err != VR_INIT_ERROR_NONE || settings_ptr == 0 {
-            unsafe {
-                shutdown_internal();
-                close_library(lib_handle);
+        let settings = if need_settings {
+            let mut iface_err: i32 = 0;
+            let ptr =
+                unsafe { get_generic_interface(FNTABLE_IVR_SETTINGS_003.as_ptr(), &mut iface_err) };
+            if iface_err != VR_INIT_ERROR_NONE || ptr == 0 {
+                unsafe {
+                    shutdown_internal();
+                    close_library(lib_handle);
+                }
+                return Err(OpenVrError::InterfaceFailed(iface_err));
             }
-            return Err(OpenVrError::InterfaceFailed(iface_err));
-        }
+            ptr as *const VrIvrSettingsFnTable
+        } else {
+            core::ptr::null()
+        };
 
-        let mut sys_err: i32 = 0;
-        let system_ptr =
-            unsafe { get_generic_interface(FNTABLE_IVR_SYSTEM_022.as_ptr(), &mut sys_err) };
-        let system = if sys_err == VR_INIT_ERROR_NONE && system_ptr != 0 {
-            system_ptr as *const VrIvrSystemFnTable
+        let applications = if need_applications {
+            let mut app_err: i32 = 0;
+            let ptr = unsafe {
+                get_generic_interface(FNTABLE_IVR_APPLICATIONS_007.as_ptr(), &mut app_err)
+            };
+            if app_err != VR_INIT_ERROR_NONE || ptr == 0 {
+                unsafe {
+                    shutdown_internal();
+                    close_library(lib_handle);
+                }
+                return Err(OpenVrError::InterfaceFailed(app_err));
+            }
+            ptr as *const VrIvrApplicationsFnTable
+        } else {
+            core::ptr::null()
+        };
+
+        let system = if app_type == VR_APPLICATION_BACKGROUND {
+            let mut sys_err: i32 = 0;
+            let ptr =
+                unsafe { get_generic_interface(FNTABLE_IVR_SYSTEM_022.as_ptr(), &mut sys_err) };
+            if sys_err == VR_INIT_ERROR_NONE && ptr != 0 {
+                ptr as *const VrIvrSystemFnTable
+            } else {
+                core::ptr::null()
+            }
         } else {
             core::ptr::null()
         };
@@ -151,8 +217,9 @@ impl OpenVr {
         Ok(Self {
             lib_handle,
             shutdown_internal,
-            settings: settings_ptr as *const VrIvrSettingsFnTable,
+            settings,
             system,
+            applications,
         })
     }
 
@@ -194,11 +261,76 @@ impl OpenVr {
         }
     }
 
+    pub fn add_application_manifest(
+        &self,
+        path_z: &[u8],
+        temporary: bool,
+    ) -> Result<(), OpenVrError> {
+        if self.applications.is_null() {
+            return Err(OpenVrError::InterfaceFailed(0));
+        }
+        let err = unsafe {
+            ((*self.applications).add_application_manifest)(path_z.as_ptr(), temporary)
+        };
+        if err == VR_APPLICATION_ERROR_NONE {
+            Ok(())
+        } else {
+            Err(OpenVrError::ApplicationError(err))
+        }
+    }
+
+    pub fn remove_application_manifest(&self, path_z: &[u8]) -> Result<(), OpenVrError> {
+        if self.applications.is_null() {
+            return Err(OpenVrError::InterfaceFailed(0));
+        }
+        let err = unsafe { ((*self.applications).remove_application_manifest)(path_z.as_ptr()) };
+        if err == VR_APPLICATION_ERROR_NONE {
+            Ok(())
+        } else {
+            Err(OpenVrError::ApplicationError(err))
+        }
+    }
+
+    pub fn set_application_auto_launch(
+        &self,
+        app_key_z: &[u8],
+        auto_launch: bool,
+    ) -> Result<(), OpenVrError> {
+        if self.applications.is_null() {
+            return Err(OpenVrError::InterfaceFailed(0));
+        }
+        let err = unsafe {
+            ((*self.applications).set_application_auto_launch)(app_key_z.as_ptr(), auto_launch)
+        };
+        if err == VR_APPLICATION_ERROR_NONE {
+            Ok(())
+        } else {
+            Err(OpenVrError::ApplicationError(err))
+        }
+    }
+
+    pub fn is_application_installed(&self, app_key_z: &[u8]) -> bool {
+        if self.applications.is_null() {
+            return false;
+        }
+        unsafe { ((*self.applications).is_application_installed)(app_key_z.as_ptr()) }
+    }
+
+    pub fn get_application_auto_launch(&self, app_key_z: &[u8]) -> bool {
+        if self.applications.is_null() {
+            return false;
+        }
+        unsafe { ((*self.applications).get_application_auto_launch)(app_key_z.as_ptr()) }
+    }
+
     pub fn shutdown(self) {
         drop(self);
     }
 
     fn set_float(&self, section: &[u8], key: &[u8], value: f32) -> Result<(), OpenVrError> {
+        if self.settings.is_null() {
+            return Err(OpenVrError::InterfaceFailed(0));
+        }
         let mut err: i32 = VR_SETTINGS_ERROR_NONE;
         unsafe {
             ((*self.settings).set_float)(section.as_ptr(), key.as_ptr(), value, &mut err);
@@ -211,6 +343,9 @@ impl OpenVr {
     }
 
     fn get_float(&self, section: &[u8], key: &[u8]) -> Result<f32, OpenVrError> {
+        if self.settings.is_null() {
+            return Err(OpenVrError::InterfaceFailed(0));
+        }
         let mut err: i32 = VR_SETTINGS_ERROR_NONE;
         let val = unsafe { ((*self.settings).get_float)(section.as_ptr(), key.as_ptr(), &mut err) };
         if err == VR_SETTINGS_ERROR_NONE {
