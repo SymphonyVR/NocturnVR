@@ -57,6 +57,64 @@ impl ScheduleConfig {
             (self.day_cct, self.day_lum)
         }
     }
+
+    /// Compute exact milliseconds until the schedule's gains next differ from `current_gains`
+    /// by more than `threshold` (or the next phase boundary). Returns `Some(ms >= 1000)`.
+    pub fn next_wake_delay_ms(
+        &self,
+        minutes_since_midnight: f32,
+        current_gains: RgbGain,
+        threshold: f32,
+    ) -> Option<u64> {
+        let start = self.ramp_start_min as f32;
+        let end = self.ramp_end_min as f32;
+        let hold_end = self.hold_end_min as f32;
+
+        let ramp_dur = circular_distance(start, end);
+        let hold_dur = circular_distance(end, hold_end);
+        let elapsed = circular_distance(start, minutes_since_midnight);
+
+        if ramp_dur > 0.0 && elapsed < ramp_dur {
+            let night_gains = cct_to_rgb_gain(self.night_cct, self.night_lum);
+            if !night_gains.differs_from(current_gains, threshold) {
+                return Some(mins_to_ms(ramp_dur + hold_dur - elapsed));
+            }
+
+            let mut lo = elapsed;
+            let mut hi = ramp_dur;
+            let mut i = 0;
+            while i < 18 {
+                let mid = 0.5 * (lo + hi);
+                let t = clamp_f32(mid / ramp_dur, 0.0, 1.0);
+                let s = t * t * (3.0 - 2.0 * t);
+                let cct = self.day_cct + (self.night_cct - self.day_cct) * s;
+                let lum = self.day_lum + (self.night_lum - self.day_lum) * s;
+                if cct_to_rgb_gain(cct, lum).differs_from(current_gains, threshold) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+                i += 1;
+            }
+
+            return Some(mins_to_ms((hi - elapsed) + (0.05 / 60.0)));
+        }
+
+        if elapsed < ramp_dur + hold_dur {
+            Some(mins_to_ms(ramp_dur + hold_dur - elapsed))
+        } else {
+            Some(mins_to_ms(MINUTES_PER_DAY - elapsed))
+        }
+    }
+}
+
+#[inline]
+fn mins_to_ms(mins: f32) -> u64 {
+    if mins <= 0.0 {
+        return 1000;
+    }
+    let ms = (mins * 60_000.0 + 0.5) as u64;
+    if ms < 1000 { 1000 } else { ms }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,6 +157,25 @@ impl LightingMode {
             Self::DeepSleep => "DeepSleep",
             Self::Off => "Off",
             Self::Custom { .. } => "Custom",
+        }
+    }
+
+    /// Returns `None` for fixed modes so the kernel reactor sleeps indefinitely with zero timer wakeups.
+    pub fn next_wake_delay_ms(
+        self,
+        cfg: &ScheduleConfig,
+        minutes_since_midnight: f32,
+        current_gains: RgbGain,
+        threshold: f32,
+    ) -> Option<u64> {
+        match self {
+            Self::Auto => cfg.next_wake_delay_ms(minutes_since_midnight, current_gains, threshold),
+            Self::Day
+            | Self::Evening
+            | Self::Night
+            | Self::DeepSleep
+            | Self::Off
+            | Self::Custom { .. } => None,
         }
     }
 }
@@ -232,5 +309,71 @@ mod tests {
     fn off_mode_returns_neutral_gain() {
         let (_, _, gains) = LightingMode::Off.evaluate(&ScheduleConfig::DEFAULT, 200.0);
         assert_eq!(gains, RgbGain::NEUTRAL);
+    }
+
+    #[test]
+    fn fixed_modes_disarm_timer() {
+        let cfg = ScheduleConfig::DEFAULT;
+        for mode in [
+            LightingMode::Day,
+            LightingMode::Evening,
+            LightingMode::Night,
+            LightingMode::DeepSleep,
+            LightingMode::Off,
+            LightingMode::Custom {
+                cct: 3000.0,
+                lum: 0.7,
+            },
+        ] {
+            assert_eq!(
+                mode.next_wake_delay_ms(&cfg, 105.0, RgbGain::NEUTRAL, 0.002),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn day_and_night_holds_sleep_until_exact_boundaries() {
+        let cfg = ScheduleConfig::DEFAULT;
+        let day_gains = cct_to_rgb_gain(DAY_CCT, DAY_LUM);
+        let delay_day = cfg.next_wake_delay_ms(12.0 * 60.0, day_gains, 0.002).unwrap();
+        assert!(
+            delay_day >= 44_999_000 && delay_day <= 45_001_000,
+            "delay_day={delay_day}"
+        );
+
+        let night_gains = cct_to_rgb_gain(NIGHT_CCT, NIGHT_LUM);
+        let delay_night = cfg
+            .next_wake_delay_ms(4.0 * 60.0, night_gains, 0.002)
+            .unwrap();
+        assert!(
+            delay_night >= 21_599_000 && delay_night <= 21_601_000,
+            "delay_night={delay_night}"
+        );
+    }
+
+    #[test]
+    fn mid_ramp_computes_exact_threshold_crossing() {
+        let cfg = ScheduleConfig::DEFAULT;
+        let now = 105.0_f32; // 01:45, midpoint of 00:30..03:00
+        let (cct, lum) = cfg.evaluate(now);
+        let current = cct_to_rgb_gain(cct, lum);
+
+        let delay_ms = cfg.next_wake_delay_ms(now, current, 0.002).unwrap();
+        assert!(delay_ms > 1000 && delay_ms < 600_000, "delay_ms={delay_ms}");
+
+        let wake_min = now + (delay_ms as f32) / 60_000.0;
+        let (wc, wl) = cfg.evaluate(wake_min);
+        assert!(
+            cct_to_rgb_gain(wc, wl).differs_from(current, 0.002),
+            "at wake_min={wake_min}, gains did not cross 0.002"
+        );
+
+        let pre_min = wake_min - (2.0 / 60.0);
+        let (pc, pl) = cfg.evaluate(pre_min);
+        assert!(
+            !cct_to_rgb_gain(pc, pl).differs_from(current, 0.002),
+            "at pre_min={pre_min}, gains crossed 0.002 too early"
+        );
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod color;
 pub mod openvr;
+pub mod reactor;
 pub mod schedule;
 
 #[cfg(feature = "control")]

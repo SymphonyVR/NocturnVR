@@ -1,8 +1,8 @@
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 use crate::color::RgbGain;
-use crate::openvr::{OpenVr, VR_EVENT_QUIT};
+use crate::openvr::{OpenVr, VR_EVENT_QUIT, steamvr_log_dir};
+use crate::reactor::{KernelReactor, WakeReason, WakeSignal};
 use crate::schedule::{LightingMode, ScheduleConfig, local_minutes_since_midnight};
 
 pub struct DaemonSnapshot {
@@ -25,6 +25,7 @@ pub struct DaemonState {
     pub last_gains: RgbGain,
     pub last_applied: Option<RgbGain>,
     pub wakeup: Option<Box<dyn Fn() + Send + Sync>>,
+    pub vr_signal: Option<WakeSignal>,
 }
 
 pub struct SharedState {
@@ -48,6 +49,7 @@ impl SharedState {
                 last_gains: gains,
                 last_applied: None,
                 wakeup: None,
+                vr_signal: None,
             }),
             cv: Condvar::new(),
         })
@@ -76,7 +78,7 @@ impl SharedState {
     }
 
     pub fn set_mode(&self, mode: LightingMode) {
-        let wakeup = {
+        let (wakeup, vr_signal) = {
             let mut g = self.inner.lock().unwrap();
             g.mode = mode;
             g.dirty = true;
@@ -86,20 +88,56 @@ impl SharedState {
             g.last_lum = lum;
             g.last_gains = gains;
             self.cv.notify_all();
-            g.wakeup.as_ref().map(|cb| cb.as_ref() as *const dyn Fn())
+            (
+                g.wakeup.as_ref().map(|cb| cb.as_ref() as *const dyn Fn()),
+                g.vr_signal,
+            )
         };
+        if let Some(sig) = vr_signal {
+            sig.wake();
+        }
+        if let Some(cb) = wakeup {
+            unsafe { (*cb)() };
+        }
+    }
+
+    pub fn notify_system_time_change(&self) {
+        let (wakeup, vr_signal) = {
+            let mut g = self.inner.lock().unwrap();
+            g.dirty = true;
+            let (cct, lum, gains) =
+                g.mode
+                    .evaluate(&ScheduleConfig::DEFAULT, local_minutes_since_midnight());
+            g.last_cct = cct;
+            g.last_lum = lum;
+            g.last_gains = gains;
+            self.cv.notify_all();
+            (
+                g.wakeup.as_ref().map(|cb| cb.as_ref() as *const dyn Fn()),
+                g.vr_signal,
+            )
+        };
+        if let Some(sig) = vr_signal {
+            sig.wake();
+        }
         if let Some(cb) = wakeup {
             unsafe { (*cb)() };
         }
     }
 
     pub fn request_quit(&self) {
-        let wakeup = {
+        let (wakeup, vr_signal) = {
             let mut g = self.inner.lock().unwrap();
             g.running = false;
             self.cv.notify_all();
-            g.wakeup.as_ref().map(|cb| cb.as_ref() as *const dyn Fn())
+            (
+                g.wakeup.as_ref().map(|cb| cb.as_ref() as *const dyn Fn()),
+                g.vr_signal,
+            )
         };
+        if let Some(sig) = vr_signal {
+            sig.wake();
+        }
         if let Some(cb) = wakeup {
             unsafe { (*cb)() };
         }
@@ -113,9 +151,12 @@ impl SharedState {
     }
 
     fn notify_tray(&self) {
-        let g = self.inner.lock().unwrap();
-        if let Some(cb) = &g.wakeup {
-            cb();
+        let wakeup = {
+            let g = self.inner.lock().unwrap();
+            g.wakeup.as_ref().map(|cb| cb.as_ref() as *const dyn Fn())
+        };
+        if let Some(cb) = wakeup {
+            unsafe { (*cb)() };
         }
     }
 }
@@ -209,12 +250,17 @@ pub fn parse_mode(arg: &str) -> Option<LightingMode> {
 }
 
 pub fn run_vr_loop(state: Arc<SharedState>) {
+    let Some(mut reactor) = KernelReactor::new(true) else {
+        return;
+    };
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.vr_signal = reactor.signal();
+    }
+
     loop {
-        {
-            let g = state.inner.lock().unwrap();
-            if !g.running {
-                break;
-            }
+        if !state.snapshot().running {
+            break;
         }
 
         let Ok(vr) = OpenVr::init_background() else {
@@ -225,16 +271,34 @@ pub fn run_vr_loop(state: Arc<SharedState>) {
             }
             state.notify_tray();
 
-            let mut g = state.inner.lock().unwrap();
-            if g.running {
-                let (ng, _) = state.cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
-                g = ng;
+            reactor.disarm_timer();
+            let mut log_dir = [0u8; 512];
+            if let Some(len) = steamvr_log_dir(&mut log_dir) {
+                reactor.watch_steamvr_startup(&log_dir[..len + 1]);
             }
-            if !g.running {
-                break;
+
+            // Block in kernel wait until SteamVR writes to its log directory or user signals quit.
+            loop {
+                if !state.snapshot().running {
+                    break;
+                }
+                match reactor.wait_blocking() {
+                    WakeReason::SteamVrDirChanged => break,
+                    WakeReason::Signal => {
+                        if !state.snapshot().running {
+                            break;
+                        }
+                    }
+                    WakeReason::Timer | WakeReason::VrMonitorExited | WakeReason::VrServerExited => {
+                    }
+                }
             }
+            reactor.stop_watching_startup();
             continue;
         };
+
+        reactor.stop_watching_startup();
+        reactor.attach_steamvr_processes();
 
         {
             let mut g = state.inner.lock().unwrap();
@@ -244,65 +308,83 @@ pub fn run_vr_loop(state: Arc<SharedState>) {
         }
         state.notify_tray();
 
-        let mut tick_count: u32 = 0;
         let mut steamvr_quit = false;
 
         loop {
-            while let Some(ev) = vr.poll_next_event() {
-                if ev.event_type == VR_EVENT_QUIT {
-                    steamvr_quit = true;
-                    break;
-                }
-            }
-            if steamvr_quit {
-                let _ = vr.set_color_gains(1.0, 1.0, 1.0);
-                vr.acknowledge_quit_exiting();
-                break;
-            }
-
-            let (running, should_apply, mode, prev_applied, autolaunch) = {
+            let (running, mode, prev_applied) = {
                 let mut g = state.inner.lock().unwrap();
-                let apply = g.dirty || tick_count == 0;
                 g.dirty = false;
-                (g.running, apply, g.mode, g.last_applied, g.autolaunch)
+                (g.running, g.mode, g.last_applied)
             };
 
-            let _ = autolaunch;
             if !running {
                 let _ = vr.set_color_gains(1.0, 1.0, 1.0);
                 break;
             }
 
-            if should_apply {
-                let (cct, lum, gains) =
-                    mode.evaluate(&ScheduleConfig::DEFAULT, local_minutes_since_midnight());
-                let changed = prev_applied.map_or(true, |prev| gains.differs_from(prev, 0.002));
-                let applied = if changed {
-                    vr.set_color_gains(gains.r, gains.g, gains.b).is_ok()
-                } else {
-                    false
-                };
-                {
-                    let mut g = state.inner.lock().unwrap();
-                    g.last_cct = cct;
-                    g.last_lum = lum;
-                    g.last_gains = gains;
-                    if applied {
-                        g.last_applied = Some(gains);
-                    }
-                }
-                state.notify_tray();
+            let now_min = local_minutes_since_midnight();
+            let (cct, lum, gains) = mode.evaluate(&ScheduleConfig::DEFAULT, now_min);
+            let changed = prev_applied.map_or(true, |prev| gains.differs_from(prev, 0.002));
+            let applied = if changed {
+                vr.set_color_gains(gains.r, gains.g, gains.b).is_ok()
+            } else {
+                false
+            };
+
+            let reference = if applied {
+                gains
+            } else {
+                prev_applied.unwrap_or(gains)
+            };
+            if let Some(delay_ms) =
+                mode.next_wake_delay_ms(&ScheduleConfig::DEFAULT, now_min, reference, 0.002)
+            {
+                reactor.arm_timer_ms(delay_ms);
+            } else {
+                reactor.disarm_timer();
             }
 
-            tick_count = (tick_count + 1) % 15;
+            {
+                let mut g = state.inner.lock().unwrap();
+                g.last_cct = cct;
+                g.last_lum = lum;
+                g.last_gains = gains;
+                if applied {
+                    g.last_applied = Some(gains);
+                }
+            }
+            state.notify_tray();
 
-            let g = state.inner.lock().unwrap();
-            if g.running && !g.dirty {
-                let _ = state.cv.wait_timeout(g, Duration::from_secs(2)).unwrap();
+            match reactor.wait_blocking() {
+                WakeReason::Timer | WakeReason::Signal => {}
+                WakeReason::VrMonitorExited => {
+                    let mut saw_quit = false;
+                    while let Some(ev) = vr.poll_next_event() {
+                        if ev.event_type == VR_EVENT_QUIT {
+                            saw_quit = true;
+                        }
+                    }
+                    if saw_quit {
+                        let _ = vr.set_color_gains(1.0, 1.0, 1.0);
+                        vr.acknowledge_quit_exiting();
+                        steamvr_quit = true;
+                        break;
+                    }
+                    reactor.detach_vrmonitor();
+                }
+                WakeReason::VrServerExited => {
+                    let _ = vr.set_color_gains(1.0, 1.0, 1.0);
+                    steamvr_quit = true;
+                    break;
+                }
+                WakeReason::SteamVrDirChanged => {}
             }
         }
 
+        reactor.disarm_timer();
+        reactor.detach_steamvr_processes();
         vr.shutdown();
+
         let should_exit = {
             let mut g = state.inner.lock().unwrap();
             g.connected = false;
@@ -318,4 +400,7 @@ pub fn run_vr_loop(state: Arc<SharedState>) {
             break;
         }
     }
+
+    let mut g = state.inner.lock().unwrap();
+    g.vr_signal = None;
 }

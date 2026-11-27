@@ -365,16 +365,16 @@ impl Drop for OpenVr {
     }
 }
 
-/// Extract the first string entry inside the `"runtime"` array in `openvrpaths.vrpath`.
-fn extract_first_runtime_path(json: &[u8], out: &mut [u8]) -> Option<usize> {
-    let needle = b"\"runtime\"";
+/// Extract the first string entry inside a named JSON array (e.g. `"runtime"` or `"log"`)
+/// in `openvrpaths.vrpath`.
+fn extract_first_array_path(json: &[u8], key: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut i = 0usize;
     let key_pos = loop {
-        if i + needle.len() > json.len() {
+        if i + key.len() > json.len() {
             return None;
         }
-        if &json[i..i + needle.len()] == needle {
-            break i + needle.len();
+        if &json[i..i + key.len()] == key {
+            break i + key.len();
         }
         i += 1;
     };
@@ -425,6 +425,20 @@ fn extract_first_runtime_path(json: &[u8], out: &mut [u8]) -> Option<usize> {
     None
 }
 
+/// Read the first SteamVR log directory from `openvrpaths.vrpath` into `out` as a
+/// NUL-terminated path. Returns the byte length excluding the trailing NUL.
+#[inline(never)]
+pub fn steamvr_log_dir(out: &mut [u8]) -> Option<usize> {
+    let mut json_buf = [0u8; 2048];
+    let json_len = platform::read_vrpath_file(&mut json_buf)?;
+    let len = extract_first_array_path(&json_buf[..json_len], b"\"log\"", out)?;
+    if len == 0 || len >= out.len() {
+        return None;
+    }
+    out[len] = 0;
+    Some(len)
+}
+
 fn append_bytes(dst: &mut [u8], pos: &mut usize, src: &[u8]) -> bool {
     if *pos + src.len() > dst.len() {
         return false;
@@ -450,7 +464,7 @@ mod platform {
     use windows_sys::Win32::System::Environment::GetEnvironmentVariableA;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
-    use super::{append_bytes, extract_first_runtime_path};
+    use super::{append_bytes, extract_first_array_path};
 
     #[inline(never)]
     pub fn load_openvr_library() -> Option<*mut c_void> {
@@ -474,7 +488,7 @@ mod platform {
     }
 
     #[inline(never)]
-    fn try_load_from_vrpath() -> Option<*mut c_void> {
+    pub fn read_vrpath_file(json_buf: &mut [u8]) -> Option<usize> {
         let mut vrpath_file = [0u8; 512];
         let env_len = unsafe {
             GetEnvironmentVariableA(
@@ -490,11 +504,15 @@ mod platform {
         if !append_bytes(&mut vrpath_file, &mut pos, b"\\openvr\\openvrpaths.vrpath\0") {
             return None;
         }
+        read_file_prefix(vrpath_file.as_ptr(), json_buf)
+    }
 
+    #[inline(never)]
+    fn try_load_from_vrpath() -> Option<*mut c_void> {
         let mut json_buf = [0u8; 2048];
-        let json_len = read_file_prefix(vrpath_file.as_ptr(), &mut json_buf)?;
+        let json_len = read_vrpath_file(&mut json_buf)?;
         let mut dll_path = [0u8; 512];
-        let rt_len = extract_first_runtime_path(&json_buf[..json_len], &mut dll_path)?;
+        let rt_len = extract_first_array_path(&json_buf[..json_len], b"\"runtime\"", &mut dll_path)?;
         let mut dll_pos = rt_len;
         if !append_bytes(&mut dll_path, &mut dll_pos, b"\\bin\\win64\\openvr_api.dll\0") {
             return None;
@@ -556,7 +574,7 @@ mod platform {
 mod platform {
     use core::ffi::c_void;
 
-    use super::{append_bytes, extract_first_runtime_path};
+    use super::{append_bytes, extract_first_array_path};
 
     const RTLD_LAZY: i32 = 1;
     const O_RDONLY: i32 = 0;
@@ -618,7 +636,7 @@ mod platform {
     }
 
     #[inline(never)]
-    fn try_load_from_vrpath() -> Option<*mut c_void> {
+    pub fn read_vrpath_file(json_buf: &mut [u8]) -> Option<usize> {
         let mut vrpath_file = [0u8; 512];
         let mut pos = 0usize;
 
@@ -643,10 +661,15 @@ mod platform {
             }
         }
 
+        read_file_prefix(vrpath_file.as_ptr(), json_buf)
+    }
+
+    #[inline(never)]
+    fn try_load_from_vrpath() -> Option<*mut c_void> {
         let mut json_buf = [0u8; 2048];
-        let json_len = read_file_prefix(vrpath_file.as_ptr(), &mut json_buf)?;
+        let json_len = read_vrpath_file(&mut json_buf)?;
         let mut so_path = [0u8; 512];
-        let rt_len = extract_first_runtime_path(&json_buf[..json_len], &mut so_path)?;
+        let rt_len = extract_first_array_path(&json_buf[..json_len], b"\"runtime\"", &mut so_path)?;
         let mut so_pos = rt_len;
         if !append_bytes(&mut so_path, &mut so_pos, b"/bin/linux64/libopenvr_api.so\0") {
             return None;

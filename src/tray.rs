@@ -51,11 +51,12 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, HWND_MESSAGE, LoadCursorW,
-        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-        TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
-        WM_NULL, WM_RBUTTONUP, WNDCLASSW, GetMessageW, IDC_ARROW,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE,
+        IDC_ARROW, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+        WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMECHANGE,
+        WNDCLASSW,
     };
 
     use super::moon_icon_rgba;
@@ -255,6 +256,12 @@ mod platform {
                         }
                         _ => {}
                     }
+                }
+                0
+            }
+            WM_TIMECHANGE | WM_POWERBROADCAST => {
+                if let Some(state) = STATE.get() {
+                    state.notify_system_time_change();
                 }
                 0
             }

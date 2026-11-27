@@ -10,6 +10,7 @@ mod headless {
     use core::panic::PanicInfo;
     use nocturn_vr::color::RgbGain;
     use nocturn_vr::openvr::{OpenVr, VR_EVENT_QUIT};
+    use nocturn_vr::reactor::{KernelReactor, WakeReason};
     use nocturn_vr::schedule::{ScheduleConfig, local_minutes_since_midnight};
 
     #[cfg(all(target_os = "windows", target_env = "msvc"))]
@@ -71,13 +72,7 @@ mod headless {
 
     #[cfg(target_os = "windows")]
     mod sys {
-        use windows_sys::Win32::System::Threading::{ExitProcess, Sleep};
-
-        pub fn sleep_ms(ms: u32) {
-            unsafe {
-                Sleep(ms);
-            }
-        }
+        use windows_sys::Win32::System::Threading::ExitProcess;
 
         pub fn exit(code: u32) -> ! {
             unsafe { ExitProcess(code) }
@@ -86,25 +81,8 @@ mod headless {
 
     #[cfg(target_os = "linux")]
     mod sys {
-        #[repr(C)]
-        struct Timespec {
-            tv_sec: isize,
-            tv_nsec: isize,
-        }
-
         unsafe extern "C" {
-            fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> i32;
             fn _exit(status: i32) -> !;
-        }
-
-        pub fn sleep_ms(ms: u32) {
-            let req = Timespec {
-                tv_sec: (ms / 1000) as isize,
-                tv_nsec: ((ms % 1000) as isize) * 1_000_000,
-            };
-            unsafe {
-                nanosleep(&req, core::ptr::null_mut());
-            }
         }
 
         pub fn exit(code: u32) -> ! {
@@ -116,34 +94,59 @@ mod headless {
         let Ok(vr) = OpenVr::init_background() else {
             return 1;
         };
+        let Some(mut reactor) = KernelReactor::new(false) else {
+            vr.shutdown();
+            return 2;
+        };
+        reactor.attach_steamvr_processes();
 
         let mut prev_gains: Option<RgbGain> = None;
-        let mut tick: u32 = 0;
 
         loop {
-            while let Some(ev) = vr.poll_next_event() {
-                if ev.event_type == VR_EVENT_QUIT {
+            let now_min = local_minutes_since_midnight();
+            let (cct, lum) = ScheduleConfig::DEFAULT.evaluate(now_min);
+            let gains = nocturn_vr::color::cct_to_rgb_gain(cct, lum);
+            let changed = match prev_gains {
+                Some(prev) => gains.differs_from(prev, 0.002),
+                None => true,
+            };
+            if changed && vr.set_color_gains(gains.r, gains.g, gains.b).is_ok() {
+                prev_gains = Some(gains);
+            }
+
+            let reference = prev_gains.unwrap_or(gains);
+            if let Some(delay_ms) =
+                ScheduleConfig::DEFAULT.next_wake_delay_ms(now_min, reference, 0.002)
+            {
+                reactor.arm_timer_ms(delay_ms);
+            } else {
+                reactor.disarm_timer();
+            }
+
+            match reactor.wait_blocking() {
+                WakeReason::Timer => {}
+                WakeReason::VrMonitorExited => {
+                    let mut quit = false;
+                    while let Some(ev) = vr.poll_next_event() {
+                        if ev.event_type == VR_EVENT_QUIT {
+                            quit = true;
+                        }
+                    }
+                    if quit {
+                        let _ = vr.set_color_gains(1.0, 1.0, 1.0);
+                        vr.acknowledge_quit_exiting();
+                        vr.shutdown();
+                        return 0;
+                    }
+                    reactor.detach_vrmonitor();
+                }
+                WakeReason::VrServerExited => {
                     let _ = vr.set_color_gains(1.0, 1.0, 1.0);
-                    vr.acknowledge_quit_exiting();
                     vr.shutdown();
                     return 0;
                 }
+                WakeReason::Signal | WakeReason::SteamVrDirChanged => {}
             }
-
-            if tick == 0 {
-                let (cct, lum) = ScheduleConfig::DEFAULT.evaluate(local_minutes_since_midnight());
-                let gains = nocturn_vr::color::cct_to_rgb_gain(cct, lum);
-                let changed = match prev_gains {
-                    Some(prev) => gains.differs_from(prev, 0.002),
-                    None => true,
-                };
-                if changed && vr.set_color_gains(gains.r, gains.g, gains.b).is_ok() {
-                    prev_gains = Some(gains);
-                }
-            }
-
-            tick = (tick + 1) % 15;
-            sys::sleep_ms(2000);
         }
     }
 
