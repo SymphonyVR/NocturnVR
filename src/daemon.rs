@@ -2,8 +2,29 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::color::RgbGain;
 use crate::openvr::{OpenVr, VR_EVENT_QUIT, steamvr_log_dir};
-use crate::reactor::{KernelReactor, WakeReason, WakeSignal};
+use crate::reactor::{
+    KernelReactor, WakeReason, WakeSignal, enter_low_power_mode, vrserver_log_stamp,
+};
 use crate::schedule::{LightingMode, ScheduleConfig, local_minutes_since_midnight};
+
+#[derive(Clone, Copy, PartialEq)]
+struct TraySig {
+    mode: LightingMode,
+    connected: bool,
+    cct_rounded: i32,
+    lum_pct: i32,
+}
+
+impl TraySig {
+    fn from_parts(mode: LightingMode, connected: bool, cct: f32, lum: f32) -> Self {
+        Self {
+            mode,
+            connected,
+            cct_rounded: (cct + 0.5) as i32,
+            lum_pct: (lum * 100.0 + 0.5) as i32,
+        }
+    }
+}
 
 pub struct DaemonSnapshot {
     pub mode: LightingMode,
@@ -24,6 +45,7 @@ pub struct DaemonState {
     pub last_lum: f32,
     pub last_gains: RgbGain,
     pub last_applied: Option<RgbGain>,
+    last_tray_sig: Option<TraySig>,
     pub wakeup: Option<Box<dyn Fn() + Send + Sync>>,
     pub vr_signal: Option<WakeSignal>,
 }
@@ -48,6 +70,7 @@ impl SharedState {
                 last_lum: lum,
                 last_gains: gains,
                 last_applied: None,
+                last_tray_sig: None,
                 wakeup: None,
                 vr_signal: None,
             }),
@@ -150,10 +173,16 @@ impl SharedState {
         }
     }
 
-    fn notify_tray(&self) {
+    fn notify_tray_if_changed(&self) {
         let wakeup = {
-            let g = self.inner.lock().unwrap();
-            g.wakeup.as_ref().map(|cb| cb.as_ref() as *const dyn Fn())
+            let mut g = self.inner.lock().unwrap();
+            let sig = TraySig::from_parts(g.mode, g.connected, g.last_cct, g.last_lum);
+            if g.last_tray_sig == Some(sig) && g.running {
+                None
+            } else {
+                g.last_tray_sig = Some(sig);
+                g.wakeup.as_ref().map(|cb| cb.as_ref() as *const dyn Fn())
+            }
         };
         if let Some(cb) = wakeup {
             unsafe { (*cb)() };
@@ -249,7 +278,56 @@ pub fn parse_mode(arg: &str) -> Option<LightingMode> {
     }
 }
 
+fn wait_for_steamvr(reactor: &mut KernelReactor, state: &SharedState) -> Option<OpenVr> {
+    reactor.disarm_timer();
+    let mut log_dir = [0u8; 512];
+    let log_dir_len = steamvr_log_dir(&mut log_dir);
+    let mut last_stamp = log_dir_len.and_then(|len| vrserver_log_stamp(&log_dir[..len + 1]));
+    if let Some(len) = log_dir_len {
+        reactor.watch_steamvr_startup(&log_dir[..len + 1]);
+    }
+
+    let result = loop {
+        if !state.snapshot().running {
+            break None;
+        }
+        match reactor.wait_blocking() {
+            WakeReason::SteamVrDirChanged => {
+                if let Some(len) = log_dir_len {
+                    let stamp = vrserver_log_stamp(&log_dir[..len + 1]);
+                    if stamp == last_stamp {
+                        continue;
+                    }
+                    last_stamp = stamp;
+                }
+                if let Ok(vr) = OpenVr::init_background() {
+                    break Some(vr);
+                }
+                // vrserver.txt just appeared while vrserver is still booting; coalesce one 2s retry.
+                reactor.arm_timer_ms_with_tolerance(2_000, 500);
+            }
+            WakeReason::Timer => {
+                reactor.disarm_timer();
+                if let Ok(vr) = OpenVr::init_background() {
+                    break Some(vr);
+                }
+            }
+            WakeReason::Signal => {
+                if !state.snapshot().running {
+                    break None;
+                }
+            }
+            WakeReason::VrMonitorExited | WakeReason::VrServerExited => {}
+        }
+    };
+
+    reactor.disarm_timer();
+    reactor.stop_watching_startup();
+    result
+}
+
 pub fn run_vr_loop(state: Arc<SharedState>) {
+    enter_low_power_mode();
     let Some(mut reactor) = KernelReactor::new(true) else {
         return;
     };
@@ -263,38 +341,21 @@ pub fn run_vr_loop(state: Arc<SharedState>) {
             break;
         }
 
-        let Ok(vr) = OpenVr::init_background() else {
-            {
-                let mut g = state.inner.lock().unwrap();
-                g.connected = false;
-                g.last_applied = None;
-            }
-            state.notify_tray();
-
-            reactor.disarm_timer();
-            let mut log_dir = [0u8; 512];
-            if let Some(len) = steamvr_log_dir(&mut log_dir) {
-                reactor.watch_steamvr_startup(&log_dir[..len + 1]);
-            }
-
-            // Block in kernel wait until SteamVR writes to its log directory or user signals quit.
-            loop {
-                if !state.snapshot().running {
-                    break;
+        let vr = match OpenVr::init_background() {
+            Ok(vr) => vr,
+            Err(_) => {
+                {
+                    let mut g = state.inner.lock().unwrap();
+                    g.connected = false;
+                    g.last_applied = None;
                 }
-                match reactor.wait_blocking() {
-                    WakeReason::SteamVrDirChanged => break,
-                    WakeReason::Signal => {
-                        if !state.snapshot().running {
-                            break;
-                        }
-                    }
-                    WakeReason::Timer | WakeReason::VrMonitorExited | WakeReason::VrServerExited => {
-                    }
+                state.notify_tray_if_changed();
+
+                match wait_for_steamvr(&mut reactor, &state) {
+                    Some(vr) => vr,
+                    None => break,
                 }
             }
-            reactor.stop_watching_startup();
-            continue;
         };
 
         reactor.stop_watching_startup();
@@ -306,7 +367,7 @@ pub fn run_vr_loop(state: Arc<SharedState>) {
             g.dirty = true;
             g.last_applied = None;
         }
-        state.notify_tray();
+        state.notify_tray_if_changed();
 
         let mut steamvr_quit = false;
 
@@ -353,7 +414,7 @@ pub fn run_vr_loop(state: Arc<SharedState>) {
                     g.last_applied = Some(gains);
                 }
             }
-            state.notify_tray();
+            state.notify_tray_if_changed();
 
             match reactor.wait_blocking() {
                 WakeReason::Timer | WakeReason::Signal => {}
@@ -394,7 +455,7 @@ pub fn run_vr_loop(state: Arc<SharedState>) {
             }
             !g.running
         };
-        state.notify_tray();
+        state.notify_tray_if_changed();
 
         if should_exit {
             break;

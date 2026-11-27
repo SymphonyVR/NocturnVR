@@ -10,7 +10,7 @@ mod headless {
     use core::panic::PanicInfo;
     use nocturn_vr::color::RgbGain;
     use nocturn_vr::openvr::{OpenVr, VR_EVENT_QUIT};
-    use nocturn_vr::reactor::{KernelReactor, WakeReason};
+    use nocturn_vr::reactor::{KernelReactor, WakeReason, enter_low_power_mode};
     use nocturn_vr::schedule::{ScheduleConfig, local_minutes_since_midnight};
 
     #[cfg(all(target_os = "windows", target_env = "msvc"))]
@@ -91,6 +91,7 @@ mod headless {
     }
 
     fn run_daemon() -> u32 {
+        enter_low_power_mode();
         let Ok(vr) = OpenVr::init_background() else {
             return 1;
         };
@@ -188,6 +189,7 @@ fn main() -> std::process::ExitCode {
         return cli::run_cli(&args);
     }
 
+    nocturn_vr::reactor::enter_low_power_mode();
     let autolaunch = args.iter().any(|a| a == "--autolaunch");
     let state = daemon::SharedState::new(autolaunch);
 

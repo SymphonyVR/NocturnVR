@@ -9,27 +9,60 @@ pub enum WakeReason {
     SteamVrDirChanged,
 }
 
-pub use platform::{KernelReactor, WakeSignal};
+pub use platform::{KernelReactor, WakeSignal, enter_low_power_mode, vrserver_log_stamp};
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use core::ffi::c_void;
+    use core::mem::size_of;
     use windows_sys::Win32::Foundation::{
         CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
-        FindFirstChangeNotificationA, FindNextChangeNotification,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FindCloseChangeNotification, FindFirstChangeNotificationA,
+        FindNextChangeNotification, GetFileAttributesExA, GetFileExInfoStandard,
+        WIN32_FILE_ATTRIBUTE_DATA,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32, Process32First, Process32Next, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{
-        CancelWaitableTimer, CreateEventW, CreateWaitableTimerW, INFINITE, OpenProcess,
-        PROCESS_SYNCHRONIZE, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
+        CancelWaitableTimer, CreateEventW, CreateWaitableTimerW, GetCurrentProcess,
+        GetCurrentThread, IDLE_PRIORITY_CLASS, INFINITE, OpenProcess,
+        PROCESS_POWER_THROTTLING_STATE, PROCESS_SYNCHRONIZE, ProcessPowerThrottling, SetEvent,
+        SetPriorityClass, SetProcessInformation, SetThreadPriority, SetWaitableTimerEx,
+        THREAD_PRIORITY_LOWEST, WaitForMultipleObjects,
     };
 
     use super::WakeReason;
+
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+    /// Opt into Windows EcoQoS (Efficiency Mode), lowest scheduling priority,
+    /// and never raise global OS timer tick resolution.
+    pub fn enter_low_power_mode() {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        };
+        unsafe {
+            let proc_handle = GetCurrentProcess();
+            SetProcessInformation(
+                proc_handle,
+                ProcessPowerThrottling,
+                &state as *const PROCESS_POWER_THROTTLING_STATE as *const c_void,
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+            SetPriorityClass(proc_handle, IDLE_PRIORITY_CLASS);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        }
+    }
 
     #[derive(Clone, Copy)]
     pub struct WakeSignal {
@@ -94,6 +127,22 @@ mod platform {
         }
 
         pub fn arm_timer_ms(&self, delay_ms: u64) {
+            let tolerable_ms: u32 = if delay_ms >= 60_000 {
+                15_000
+            } else {
+                let q = delay_ms / 4;
+                if q < 1_000 {
+                    1_000
+                } else if q > 5_000 {
+                    5_000
+                } else {
+                    q as u32
+                }
+            };
+            self.arm_timer_ms_with_tolerance(delay_ms, tolerable_ms);
+        }
+
+        pub fn arm_timer_ms_with_tolerance(&self, delay_ms: u64, tolerable_ms: u32) {
             let mut ft = FILETIME {
                 dwLowDateTime: 0,
                 dwHighDateTime: 0,
@@ -104,7 +153,15 @@ mod platform {
             let now_100ns = ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as i64);
             let due_100ns = now_100ns.saturating_add((delay_ms as i64).saturating_mul(10_000));
             unsafe {
-                SetWaitableTimer(self.timer, &due_100ns, 0, None, core::ptr::null(), 0);
+                SetWaitableTimerEx(
+                    self.timer,
+                    &due_100ns,
+                    0,
+                    None,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    tolerable_ms,
+                );
             }
         }
 
@@ -153,11 +210,7 @@ mod platform {
         pub fn watch_steamvr_startup(&mut self, log_dir_z: &[u8]) -> bool {
             self.stop_watching_startup();
             let h = unsafe {
-                FindFirstChangeNotificationA(
-                    log_dir_z.as_ptr(),
-                    0,
-                    FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
-                )
+                FindFirstChangeNotificationA(log_dir_z.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME)
             };
             if h == INVALID_HANDLE_VALUE || h.is_null() {
                 self.dir_watch = INVALID_HANDLE_VALUE;
@@ -240,6 +293,47 @@ mod platform {
     }
 
     #[inline(never)]
+    pub fn vrserver_log_stamp(log_dir_z: &[u8]) -> Option<u64> {
+        let mut path = [0u8; 512];
+        let mut len = 0usize;
+        while len < log_dir_z.len() && log_dir_z[len] != 0 {
+            if len >= path.len() {
+                return None;
+            }
+            path[len] = log_dir_z[len];
+            len += 1;
+        }
+        while len > 0 && (path[len - 1] == b'\\' || path[len - 1] == b'/') {
+            len -= 1;
+        }
+        let suffix = b"\\vrserver.txt\0";
+        if len + suffix.len() > path.len() {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < suffix.len() {
+            path[len + i] = suffix[i];
+            i += 1;
+        }
+
+        let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { core::mem::zeroed() };
+        let ok = unsafe {
+            GetFileAttributesExA(
+                path.as_ptr(),
+                GetFileExInfoStandard,
+                &mut data as *mut WIN32_FILE_ATTRIBUTE_DATA as *mut c_void,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(
+            ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+                | (data.ftLastWriteTime.dwLowDateTime as u64),
+        )
+    }
+
+    #[inline(never)]
     fn find_steamvr_pids() -> (u32, u32) {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
@@ -292,7 +386,7 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use core::ffi::c_void;
-    use core::mem::size_of;
+    use core::mem::{offset_of, size_of};
 
     use super::WakeReason;
 
@@ -312,13 +406,18 @@ mod platform {
 
     const IN_NONBLOCK: i32 = 0o4000;
     const IN_CLOEXEC: i32 = 0o2000000;
-    const IN_MODIFY: u32 = 0x0000_0002;
     const IN_MOVED_TO: u32 = 0x0000_0080;
     const IN_CREATE: u32 = 0x0000_0100;
 
     const O_RDONLY: i32 = 0;
     const EINTR: i32 = 4;
+    const AT_FDCWD: i64 = -100;
+    const SYS_NEWFSTATAT: i64 = 262;
     const SYS_PIDFD_OPEN: i64 = 434;
+
+    const PR_SET_TIMERSLACK: i32 = 29;
+    const PRIO_PROCESS: i32 = 0;
+    const SCHED_IDLE: i32 = 5;
 
     const TAG_TIMER: u64 = 1;
     const TAG_SIGNAL: u64 = 2;
@@ -348,6 +447,38 @@ mod platform {
         it_interval: Timespec,
         it_value: Timespec,
     }
+
+    #[repr(C)]
+    struct SchedParam {
+        sched_priority: i32,
+    }
+
+    #[repr(C)]
+    struct KernelStat {
+        st_dev: u64,
+        st_ino: u64,
+        st_nlink: u64,
+        st_mode: u32,
+        st_uid: u32,
+        st_gid: u32,
+        _pad0: u32,
+        st_rdev: u64,
+        st_size: i64,
+        st_blksize: i64,
+        st_blocks: i64,
+        st_atime: i64,
+        st_atime_nsec: i64,
+        st_mtime: i64,
+        st_mtime_nsec: i64,
+        st_ctime: i64,
+        st_ctime_nsec: i64,
+        _unused: [i64; 3],
+    }
+
+    const _: () = {
+        assert!(size_of::<KernelStat>() == 144);
+        assert!(offset_of!(KernelStat, st_mtime) == 88);
+    };
 
     #[repr(C)]
     struct Dirent {
@@ -380,8 +511,21 @@ mod platform {
         fn opendir(name: *const u8) -> *mut c_void;
         fn readdir(dirp: *mut c_void) -> *mut Dirent;
         fn closedir(dirp: *mut c_void) -> i32;
+        fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
         fn syscall(number: i64, ...) -> i64;
         fn __errno_location() -> *mut i32;
+    }
+
+    /// Maximize timer slack (1s) for tickless NO_HZ kernels and drop to idle scheduling priority.
+    pub fn enter_low_power_mode() {
+        let param = SchedParam { sched_priority: 0 };
+        unsafe {
+            prctl(PR_SET_TIMERSLACK, 1_000_000_000, 0, 0, 0);
+            setpriority(PRIO_PROCESS, 0, 19);
+            sched_setscheduler(0, SCHED_IDLE, &param);
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -459,6 +603,10 @@ mod platform {
         }
 
         pub fn arm_timer_ms(&self, delay_ms: u64) {
+            self.arm_timer_ms_with_tolerance(delay_ms, 0);
+        }
+
+        pub fn arm_timer_ms_with_tolerance(&self, delay_ms: u64, _tolerable_ms: u32) {
             let mut now = Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
@@ -561,9 +709,8 @@ mod platform {
             if fd < 0 {
                 return false;
             }
-            let wd = unsafe {
-                inotify_add_watch(fd, log_dir_z.as_ptr(), IN_MODIFY | IN_CREATE | IN_MOVED_TO)
-            };
+            let wd =
+                unsafe { inotify_add_watch(fd, log_dir_z.as_ptr(), IN_CREATE | IN_MOVED_TO) };
             if wd < 0 {
                 unsafe { close(fd) };
                 return false;
@@ -662,6 +809,46 @@ mod platform {
             epoll_ctl(epfd, EPOLL_CTL_DEL, fd, core::ptr::null_mut());
             close(fd);
         }
+    }
+
+    #[inline(never)]
+    pub fn vrserver_log_stamp(log_dir_z: &[u8]) -> Option<u64> {
+        let mut path = [0u8; 512];
+        let mut len = 0usize;
+        while len < log_dir_z.len() && log_dir_z[len] != 0 {
+            if len >= path.len() {
+                return None;
+            }
+            path[len] = log_dir_z[len];
+            len += 1;
+        }
+        while len > 0 && (path[len - 1] == b'/' || path[len - 1] == b'\\') {
+            len -= 1;
+        }
+        let suffix = b"/vrserver.txt\0";
+        if len + suffix.len() > path.len() {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < suffix.len() {
+            path[len + i] = suffix[i];
+            i += 1;
+        }
+
+        let mut st: KernelStat = unsafe { core::mem::zeroed() };
+        let rc = unsafe {
+            syscall(
+                SYS_NEWFSTATAT,
+                AT_FDCWD,
+                path.as_ptr(),
+                &mut st as *mut KernelStat,
+                0i64,
+            )
+        };
+        if rc < 0 {
+            return None;
+        }
+        Some((st.st_mtime as u64) ^ ((st.st_mtime_nsec as u64) << 32))
     }
 
     #[inline(never)]
