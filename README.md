@@ -137,4 +137,4 @@ NocturnVR/
 
 ## Credits
 
-Developed by **SymphonyVR**.
+Developed by **SymphonyVR**, with AI development assistance from **Gemini 4 Neon** and **Gemini 4 Hydrogen**.
