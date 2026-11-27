@@ -7,7 +7,7 @@
       "binary_path_windows": "nocturnvr.exe",
       "binary_path_linux": "nocturnvr",
       "arguments": "--autolaunch",
-      "is_dashboard_overlay": false,
+      "is_dashboard_overlay": true,
       "autolaunch": true,
       "strings": {
         "en_us": {

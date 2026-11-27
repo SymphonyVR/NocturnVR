@@ -425,18 +425,30 @@ fn extract_first_array_path(json: &[u8], key: &[u8], out: &mut [u8]) -> Option<u
     None
 }
 
-/// Read the first SteamVR log directory from `openvrpaths.vrpath` into `out` as a
-/// NUL-terminated path. Returns the byte length excluding the trailing NUL.
 #[inline(never)]
-pub fn steamvr_log_dir(out: &mut [u8]) -> Option<usize> {
+fn read_vrpath_array_dir(key: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut json_buf = [0u8; 2048];
     let json_len = platform::read_vrpath_file(&mut json_buf)?;
-    let len = extract_first_array_path(&json_buf[..json_len], b"\"log\"", out)?;
+    let len = extract_first_array_path(&json_buf[..json_len], key, out)?;
     if len == 0 || len >= out.len() {
         return None;
     }
     out[len] = 0;
     Some(len)
+}
+
+/// Read the first SteamVR log directory from `openvrpaths.vrpath` into `out` as a
+/// NUL-terminated path. Returns the byte length excluding the trailing NUL.
+#[inline(never)]
+pub fn steamvr_log_dir(out: &mut [u8]) -> Option<usize> {
+    read_vrpath_array_dir(b"\"log\"", out)
+}
+
+/// Read the first SteamVR config directory from `openvrpaths.vrpath` into `out` as a
+/// NUL-terminated path. Returns the byte length excluding the trailing NUL.
+#[inline(never)]
+pub fn steamvr_config_dir(out: &mut [u8]) -> Option<usize> {
+    read_vrpath_array_dir(b"\"config\"", out)
 }
 
 fn append_bytes(dst: &mut [u8], pos: &mut usize, src: &[u8]) -> bool {

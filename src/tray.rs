@@ -75,6 +75,7 @@ mod platform {
     const CMD_SLEEP: usize = 1005;
     const CMD_OFF: usize = 1006;
     const CMD_REGISTER: usize = 1010;
+    const CMD_UNREGISTER: usize = 1011;
     const CMD_QUIT: usize = 1099;
 
     static STATE: OnceLock<Arc<SharedState>> = OnceLock::new();
@@ -185,11 +186,13 @@ mod platform {
             }
         }
 
-        let reg_label = wide_z("Register SteamVR Auto-Launch");
+        let reg_label = wide_z("Install SteamVR Auto-Launch");
+        let unreg_label = wide_z("Uninstall SteamVR Auto-Launch");
         let quit_label = wide_z("Quit");
         unsafe {
             AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
             AppendMenuW(menu, MF_STRING, CMD_REGISTER, reg_label.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_UNREGISTER, unreg_label.as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_QUIT, quit_label.as_ptr());
         }
 
@@ -249,6 +252,9 @@ mod platform {
                         CMD_OFF => state.set_mode(LightingMode::Off),
                         CMD_REGISTER => {
                             let _ = manifest::register_autolaunch();
+                        }
+                        CMD_UNREGISTER => {
+                            let _ = manifest::unregister_autolaunch();
                         }
                         CMD_QUIT => {
                             state.request_quit();
@@ -478,9 +484,17 @@ mod platform {
                 .into(),
                 MenuItem::Separator,
                 StandardItem {
-                    label: "Register SteamVR Auto-Launch".into(),
+                    label: "Install SteamVR Auto-Launch".into(),
                     activate: Box::new(|_: &mut Self| {
                         let _ = manifest::register_autolaunch();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Uninstall SteamVR Auto-Launch".into(),
+                    activate: Box::new(|_: &mut Self| {
+                        let _ = manifest::unregister_autolaunch();
                     }),
                     ..Default::default()
                 }

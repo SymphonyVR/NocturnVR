@@ -12,8 +12,8 @@ pub fn print_help() {
          \tmode <auto|day|evening|night|sleep|off>\n\
          \t                                 Switch lighting mode on the running daemon\n\
          \tset <cct> [lum]                  Set custom CCT (1667..25000 K) and luminance (0.05..1.0)\n\
-         \tregister | --register            Register nocturnvr.vrmanifest with SteamVR auto-launch\n\
-         \tunregister | --unregister        Remove nocturnvr.vrmanifest from SteamVR\n\
+         \t--install | --register           Install nocturnvr.vrmanifest for SteamVR auto-launch\n\
+         \t--uninstall | --unregister       Remove nocturnvr.vrmanifest from SteamVR\n\
          \tquit                             Restore neutral display gains and stop the daemon\n\
          \thelp | --help                    Show this help message"
     );
@@ -55,10 +55,11 @@ pub fn run_cli(args: &[String]) -> ExitCode {
                 dispatch_ipc(&format!("SET {cct}"))
             }
         }
-        "register" | "--register" => match manifest::register_autolaunch() {
+        "install" | "--install" | "register" | "--register" => match manifest::register_autolaunch()
+        {
             Ok(path) => {
                 println!(
-                    "Registered {} (app_key: nocturn.vr.daemon) with SteamVR auto-launch.",
+                    "Installed {} (app_key: nocturn.vr.daemon) for SteamVR auto-launch.",
                     path.display()
                 );
                 ExitCode::SUCCESS
@@ -68,16 +69,18 @@ pub fn run_cli(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "unregister" | "--unregister" => match manifest::unregister_autolaunch() {
-            Ok(path) => {
-                println!("Unregistered {} from SteamVR.", path.display());
-                ExitCode::SUCCESS
+        "uninstall" | "--uninstall" | "unregister" | "--unregister" => {
+            match manifest::unregister_autolaunch() {
+                Ok(path) => {
+                    println!("Uninstalled {} from SteamVR.", path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(1)
+                }
             }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::from(1)
-            }
-        },
+        }
         "quit" => dispatch_ipc("QUIT"),
         other => {
             eprintln!("error: unknown command '{other}'");

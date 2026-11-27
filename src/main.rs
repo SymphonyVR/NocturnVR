@@ -190,6 +190,7 @@ fn main() -> std::process::ExitCode {
     }
 
     nocturn_vr::reactor::enter_low_power_mode();
+    nocturn_vr::manifest::ensure_auto_installed();
     let autolaunch = args.iter().any(|a| a == "--autolaunch");
     let state = daemon::SharedState::new(autolaunch);
 
